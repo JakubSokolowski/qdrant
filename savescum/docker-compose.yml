@@ -67,6 +67,7 @@ services:
       dockerfile: Dockerfile
     environment:
       QDRANT_NODES: "http://qdrant1:6333,http://qdrant2:6333,http://qdrant3:6333"
+      SAVESCUM_WORKLOAD_ENGINE: "${SAVESCUM_WORKLOAD_ENGINE:-swarm}"
     depends_on:
       qdrant1:
         condition: service_started
@@ -78,6 +79,7 @@ services:
       savescum.role: driver
       savescum.setup_complete: manual
       savescum.faults.target: "false"
+      savescum.faults.swarm: "true"
 
 volumes:
   qdrant1_data: {}

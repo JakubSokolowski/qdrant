@@ -112,9 +112,10 @@ async function initCollection(): Promise<void> {
 
 await waitForClusterReady();
 await initCollection();
+const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
 sdk.setupComplete();
 await sdk.flush();
-console.log("driver: setup_complete sent, starting clean 3-node Qdrant cluster workload");
+console.log(`driver: setup_complete sent, starting 3-node Qdrant ${prepared.engine} workload`);
 
 // 1. Clean monotonic points: each worker owns a current monotonic ID.
 // If ANY write to the current ID fails/times out ambiguously, we retire that ID from
@@ -525,25 +526,104 @@ async function opCheckRaftSafety(): Promise<void> {
 
 type Action = () => Promise<void>;
 
-async function workerLoop(workerId: number): Promise<void> {
+const WORKLOAD_FEATURES = [
+  "mono_upsert",
+  "append_upsert",
+  "slot_lifecycle",
+] as const;
+type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
+
+async function workerLoop(
+  workerId: number,
+  enabled: Record<WorkloadFeature, boolean>
+): Promise<void> {
   if (workerId > 1) {
     await Bun.sleep(workerId * 15);
   }
   while (true) {
-    const actions: Action[] = [
-      () => opMonotonicUpsert(workerId),
-      () => opMonotonicUpsert(workerId),
-      () => opAppendUpsert(workerId),
-      () => opAppendUpsert(workerId),
-      () => opCleanSlotLifecycle(workerId),
+    const actions: Action[] = [];
+    if (enabled.mono_upsert) {
+      actions.push(() => opMonotonicUpsert(workerId), () => opMonotonicUpsert(workerId));
+    }
+    if (enabled.append_upsert) {
+      actions.push(() => opAppendUpsert(workerId), () => opAppendUpsert(workerId));
+    }
+    if (enabled.slot_lifecycle) {
+      actions.push(() => opCleanSlotLifecycle(workerId));
+    }
+    actions.push(
       () => opAudit(workerId),
       () => opAudit(workerId),
-      () => opCheckRaftSafety(),
-    ];
+      () => opCheckRaftSafety()
+    );
     const action = sdk.randomChoice(actions);
     await action();
     await Bun.sleep(10);
   }
 }
 
-await Promise.all([workerLoop(1), workerLoop(2), workerLoop(3)]);
+if (prepared.engine === "legacy") {
+  sdk.explore("workload_engine", "legacy");
+  const allOn: Record<WorkloadFeature, boolean> = {
+    mono_upsert: true,
+    append_upsert: true,
+    slot_lifecycle: true,
+  };
+  await Promise.all([
+    workerLoop(1, allOn),
+    workerLoop(2, allOn),
+    workerLoop(3, allOn),
+  ]);
+} else if (prepared.engine === "swarm") {
+  sdk.explore("workload_engine", "swarm");
+  const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
+    minActive: 1,
+    allOnProbability: 0.15,
+  });
+  await Promise.all([
+    workerLoop(1, features),
+    workerLoop(2, features),
+    workerLoop(3, features),
+  ]);
+} else {
+  await sdk.runWorkload({
+    prepared,
+    stepCount: 1000,
+    initialState: () => ({ step: 0 }),
+    rules: {
+      mono_upsert: {
+        weight: 2,
+        apply: async (ctx, s) => {
+          const w = ctx.drawInt(1, WORKER_COUNT);
+          await opMonotonicUpsert(w);
+          s.step += 1;
+        },
+      },
+      append_upsert: {
+        weight: 2,
+        apply: async (ctx, s) => {
+          const w = ctx.drawInt(1, WORKER_COUNT);
+          await opAppendUpsert(w);
+          s.step += 1;
+        },
+      },
+      slot_lifecycle: {
+        weight: 1,
+        apply: async (ctx, s) => {
+          const w = ctx.drawInt(1, WORKER_COUNT);
+          await opCleanSlotLifecycle(w);
+          s.step += 1;
+        },
+      },
+    },
+    invariants: {
+      audit_and_raft: {
+        pauseFaults: true,
+        check: async () => {
+          await opAudit(1);
+          await opCheckRaftSafety();
+        },
+      },
+    },
+  });
+}
